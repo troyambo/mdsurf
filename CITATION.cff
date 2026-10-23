@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use mdsurf in research, please cite this software."
+title: "mdsurf: surfactant interface surface reconstruction"
+type: software
+version: 0.2.0
+authors:
+  - family-names: Kissler
+    given-names: "Troyana Yu."
+    orcid: "https://orcid.org/0000-0001-7210-5256"
+license: MIT
