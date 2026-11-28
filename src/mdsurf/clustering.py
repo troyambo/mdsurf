@@ -1,4 +1,4 @@
-"""Sparse XY-periodic layer clustering and off-layer COM aggregates."""
+"""Separate the two monolayers and group molecules outside them"""
 
 import numpy as np
 from scipy.sparse import coo_matrix
@@ -8,30 +8,28 @@ from sklearn.cluster import DBSCAN
 from sklearn.neighbors import sort_graph_by_row_values
 
 
-def _tree(points_nm: np.ndarray, box_nm: np.ndarray) -> cKDTree:
-    """Periodic in XY only; a zero boxsize leaves Z nonperiodic."""
-    wrapped = np.asarray(points_nm, dtype=float).copy()
-    wrapped[:, :2] = np.mod(wrapped[:, :2], box_nm[:2])
-    return cKDTree(wrapped, boxsize=[float(box_nm[0]), float(box_nm[1]), 0.0])
+def _periodic_tree(points: np.ndarray, box: np.ndarray) -> cKDTree:
+    """Use minimum-image distances in XY but ordinary distances in Z"""
+    wrapped = np.asarray(points, dtype=float).copy()
+    wrapped[:, :2] = np.mod(wrapped[:, :2], box[:2])
+    return cKDTree(wrapped, boxsize=[float(box[0]), float(box[1]), 0.0])
 
 
 def classify_frame(
-    positions_nm: np.ndarray,
-    box_nm: np.ndarray,
-    eps_nm: float,
+    positions: np.ndarray,
+    box: np.ndarray,
+    eps: float,
     min_samples: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return side (1 upper), local DBSCAN labels, and main-cluster mask.
+    """Assign molecules to the upper/lower layer and its largest cluster
 
-    This intentionally divides at the frame's mean COM height, as in the
-    notebook. DBSCAN is run independently on each half. Z is not periodic.
+    The mean COM height separates the two sides. Clusters are then fitted
+    independently on each side; Z is not periodic
     """
-    n = len(positions_nm)
-    if n == 0 or positions_nm.shape != (n, 3):
+    n = len(positions)
+    if positions.shape != (n, 3) or n == 0:
         raise ValueError("positions must have shape (N, 3) with N > 0")
-    if not np.all(np.isfinite(positions_nm)):
-        raise ValueError("center-of-mass positions contain non-finite values")
-    side = (positions_nm[:, 2] >= positions_nm[:, 2].mean()).astype(np.int8)
+    side = (positions[:, 2] >= positions[:, 2].mean()).astype(np.int8)
     labels = np.full(n, -1, dtype=np.int32)
     inlier = np.zeros(n, dtype=bool)
 
@@ -39,46 +37,44 @@ def classify_frame(
         indices = np.flatnonzero(side == value)
         if len(indices) < min_samples:
             continue
-        tree = _tree(positions_nm[indices], box_nm)
-        distances = tree.sparse_distance_matrix(tree, eps_nm, output_type="coo_matrix").tocsr()
+        tree = _periodic_tree(positions[indices], box)
+        distances = tree.sparse_distance_matrix(tree, eps, output_type="coo_matrix").tocsr()
         distances = sort_graph_by_row_values(distances, warn_when_not_sorted=False)
-        local_labels = DBSCAN(eps=eps_nm, min_samples=min_samples, metric="precomputed").fit_predict(
+        local_labels = DBSCAN(eps=eps, min_samples=min_samples, metric="precomputed").fit_predict(
             distances
         )
         labels[indices] = local_labels
         cluster_ids, counts = np.unique(local_labels[local_labels >= 0], return_counts=True)
         if len(cluster_ids):
-            # np.unique sorts IDs; argmax thus breaks equal-sized ties consistently.
+            # In a tie, use the smaller cluster label
             main_label = cluster_ids[np.argmax(counts)]
             inlier[indices] = local_labels == main_label
     return side, labels, inlier
 
 
 def cluster_aggregates(
-    positions_nm: np.ndarray,
-    box_nm: np.ndarray,
+    positions: np.ndarray,
+    box: np.ndarray,
     off_layer: np.ndarray,
-    cutoff_nm: float,
+    cutoff: float,
     min_micelle_size: int,
 ) -> tuple[np.ndarray, np.ndarray, list[np.ndarray]]:
-    """Connected COM components among off-layer molecules, across both Z halves.
+    """Group off-layer molecules by periodic 3D COM distance
 
-    Aggregate IDs are local to a frame and ordered by smallest topology index.
-    Layer molecules retain ID -1 and an empty kind string.
+    IDs restart each frame and follow topology order. Molecules in either
+    monolayer keep ID -1
     """
-    n = len(positions_nm)
-    if positions_nm.shape != (n, 3) or off_layer.shape != (n,):
+    n = len(positions)
+    if positions.shape != (n, 3) or off_layer.shape != (n,):
         raise ValueError("positions and off_layer mask have incompatible shapes")
-    if not np.all(np.isfinite(positions_nm)):
-        raise ValueError("center-of-mass positions contain non-finite values")
-    if not np.isfinite(cutoff_nm) or cutoff_nm <= 0 or min_micelle_size < 2:
-        raise ValueError("aggregate cutoff must be positive and min_micelle_size at least 2")
     aggregate_id = np.full(n, -1, dtype=np.int32)
     kind = np.full(n, "", dtype="<U12")
     indices = np.flatnonzero(off_layer)
     if not len(indices):
         return aggregate_id, kind, []
-    pairs = _tree(positions_nm[indices], box_nm).query_pairs(cutoff_nm, output_type="ndarray")
+    # Off-layer aggregates can cross the Z edge, unlike the two layer clusters
+    points = np.mod(positions[indices], box)
+    pairs = cKDTree(points, boxsize=box).query_pairs(cutoff, output_type="ndarray")
     graph = coo_matrix(
         (np.ones(2 * len(pairs), dtype=np.int8),
          (np.r_[pairs[:, 0], pairs[:, 1]], np.r_[pairs[:, 1], pairs[:, 0]])),

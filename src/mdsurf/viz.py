@@ -1,74 +1,74 @@
-"""Optional interactive Plotly figures and GIF rendering (install mdsurf[viz])."""
+"""Interactive views of the two reconstructed surfaces"""
 
 from io import BytesIO
 from pathlib import Path
 
 import numpy as np
+import plotly.graph_objects as go
 
 from .geometry import surface_normals
 from .models import AnalysisResult, WindowResult
 
 
-def _go():
-    try:
-        import plotly.graph_objects as go
-    except ImportError as exc:
-        raise ImportError("Install mdsurf[viz] for 3D visualizations") from exc
-    return go
-
-
-def _window(result: AnalysisResult, index: int) -> WindowResult:
-    for window in result.windows:
-        if window.index == index:
-            return window
-    raise ValueError(f"window {index} is not in this result")
-
-
-def _representative_frame(result: AnalysisResult, window: WindowResult):
+def _middle_frame(result: AnalysisResult, window: WindowResult):
     frames = [frame for frame in result.memberships if frame.window_index == window.index]
     if not frames:
         return None
-    midpoint = (frames[0].time_ns + frames[-1].time_ns) / 2
-    return min(frames, key=lambda frame: (abs(frame.time_ns - midpoint), frame.frame_index))
+    midpoint = (frames[0].time + frames[-1].time) / 2
+    return min(frames, key=lambda frame: (abs(frame.time - midpoint), frame.frame_index))
 
 
-def _title(result: AnalysisResult, window: WindowResult) -> str:
-    frame = _representative_frame(result, window)
-    suffix = f"; COM frame {frame.frame_index} at {frame.time_ns:g} ns" if frame else ""
-    return f"Mean surfaces {window.start_ns:g}-{window.end_ns:g} ns{suffix}"
+def _window_title(window: WindowResult) -> str:
+    return (f"{window.start:g}-{window.end:g} ns | "
+            f"upper {window.area_upper:.1f}, lower {window.area_lower:.1f} nm²")
+
+
+def _box_trace(box):
+    x, y, z = box
+    corners = [(0, 0), (x, 0), (x, y), (0, y), (0, 0)]
+    bx, by, bz = [], [], []
+    for height in (0, z):
+        bx += [p[0] for p in corners] + [None]
+        by += [p[1] for p in corners] + [None]
+        bz += [height] * 5 + [None]
+    for cx, cy in corners[:-1]:
+        bx += [cx, cx, None]
+        by += [cy, cy, None]
+        bz += [0, z, None]
+    return go.Scatter3d(x=bx, y=by, z=bz, mode="lines",
+                        line=dict(color="black", width=3),
+                        name="simulation box", showlegend=False)
 
 
 def _normal_trace(result: AnalysisResult, window: WindowResult, side: str, stride: int):
-    go = _go()
     normals = window.upper_normals if side == "upper" else window.lower_normals
-    surface = window.upper_surface_nm if side == "upper" else window.lower_surface_nm
+    surface = window.upper_surface if side == "upper" else window.lower_surface
     if normals is None:
-        normals = surface_normals(result.grid_x_nm, result.grid_y_nm, surface, side=side)
+        normals = surface_normals(result.grid_x, result.grid_y, surface, side=side)
     sl = np.s_[:-1:stride, :-1:stride]
     selected = normals[sl]
     valid = np.all(np.isfinite(selected), axis=-1) & np.isfinite(surface[sl])
     color = "firebrick" if side == "upper" else "royalblue"
     return go.Cone(
-        x=result.grid_x_nm[sl][valid], y=result.grid_y_nm[sl][valid], z=surface[sl][valid],
+        x=result.grid_x[sl][valid], y=result.grid_y[sl][valid], z=surface[sl][valid],
         u=selected[..., 0][valid], v=selected[..., 1][valid], w=selected[..., 2][valid],
         sizemode="absolute", sizeref=0.45, anchor="tail", showscale=False,
         colorscale=[[0, color], [1, color]], name=f"{side} normals",
     )
 
 
-def _traces(
+def _surface_traces(
     result: AnalysisResult, window: WindowResult, *,
     show_aggregates: bool = True, show_normals: bool = False, normal_stride: int = 10,
 ):
-    go = _go()
     traces = [
-        go.Surface(x=result.grid_x_nm, y=result.grid_y_nm, z=window.lower_surface_nm,
-                   colorscale="Blues", opacity=0.85, showscale=False, name="lower"),
-        go.Surface(x=result.grid_x_nm, y=result.grid_y_nm, z=window.upper_surface_nm,
-                   colorscale="Reds", opacity=0.85, showscale=False, name="upper"),
+        go.Surface(x=result.grid_x, y=result.grid_y, z=window.lower_surface,
+                   colorscale="Blues", opacity=0.9, showscale=False, name="lower"),
+        go.Surface(x=result.grid_x, y=result.grid_y, z=window.upper_surface,
+                   colorscale="Reds", opacity=0.9, showscale=False, name="upper"),
     ]
     if show_aggregates:
-        frame = _representative_frame(result, window)
+        frame = _middle_frame(result, window)
         sizes = {
             aggregate.aggregate_id: aggregate.n_molecules
             for aggregate in result.aggregates
@@ -87,7 +87,7 @@ def _traces(
                 if kinds is None:
                     kinds = np.where(frame.inlier, "", "monomer")
                 mask = (~frame.inlier) & (kinds == kind)
-                points = frame.positions_nm[mask]
+                points = frame.positions[mask]
                 ids = (
                     frame.aggregate_id[mask] if frame.aggregate_id is not None
                     else np.full(len(points), -1)
@@ -109,99 +109,75 @@ def _traces(
             _normal_trace(result, window, "lower", normal_stride),
             _normal_trace(result, window, "upper", normal_stride),
         ])
+    traces.append(_box_trace(result.box))
     return traces
 
 
-def _layout(result: AnalysisResult, title: str):
-    go = _go()
-    x, y, z = result.box_nm
+def _figure_layout(result: AnalysisResult, title: str):
+    x, y, z = result.box
     return go.Layout(
-        title=title,
+        annotations=[dict(text=f"<b>{title}</b>", x=0.5, y=0.03,
+                          xref="paper", yref="paper", showarrow=False,
+                          font=dict(size=18, color="black"))],
+        paper_bgcolor="white",
         scene=dict(
-            xaxis=dict(title="X (nm)", range=[0, x]),
-            yaxis=dict(title="Y (nm)", range=[0, y]),
-            zaxis=dict(title="Z (nm)", range=[0, z]),
-            aspectmode="data", camera=dict(projection=dict(type="orthographic")),
+            xaxis=dict(visible=False, range=[0, x]),
+            yaxis=dict(visible=False, range=[0, y]),
+            zaxis=dict(visible=False, range=[0, z]),
+            bgcolor="white",
+            aspectmode="manual",
+            aspectratio=dict(x=0.2, y=0.2, z=0.2*z/x),
+            camera=dict(eye=dict(x=1.2, y=2.2, z=0.8),
+                        up=dict(x=0, y=0, z=1),
+                        projection=dict(type="orthographic")),
         ),
-        width=900, height=700,
+        width=700, height=1100, margin=dict(l=0, r=0, t=0, b=70),
     )
 
 
 def make_surface_figure(
-    result: AnalysisResult, *, show_normals: bool = False, normal_stride: int = 10
+    result: AnalysisResult, *, show_normals: bool = False,
+    show_aggregates: bool = True, normal_stride: int = 10
 ):
-    """Build a window slider with mean surfaces and one representative COM frame."""
+    """Show complete time windows with a slider; optionally add normal arrows"""
     if normal_stride < 1:
         raise ValueError("normal_stride must be at least 1")
-    if not result.windows:
-        raise ValueError("result has no windows to visualize")
-    go = _go()
+    windows = [window for window in result.windows if window.complete]
+    if not windows:
+        raise ValueError("result has no complete windows to visualize")
     frames = [
         go.Frame(
             name=str(window.index),
-            data=_traces(result, window, show_normals=show_normals,
-                         normal_stride=normal_stride),
-            layout=go.Layout(title=_title(result, window)),
+            data=_surface_traces(result, window, show_aggregates=show_aggregates,
+                                 show_normals=show_normals, normal_stride=normal_stride),
+            layout=go.Layout(annotations=_figure_layout(result, _window_title(window)).annotations),
         )
-        for window in result.windows
+        for window in windows
     ]
-    first = result.windows[0]
+    first = windows[0]
     fig = go.Figure(data=frames[0].data, frames=frames,
-                    layout=_layout(result, _title(result, first)))
+                    layout=_figure_layout(result, _window_title(first)))
     fig.update_layout(
-        updatemenus=[dict(type="buttons", buttons=[dict(
-            label="Play", method="animate",
-            args=[None, {"frame": {"duration": 400, "redraw": True}}],
-        )])],
+        updatemenus=[dict(type="buttons", showactive=False, buttons=[
+            dict(label="Play", method="animate",
+                 args=[None, {"frame": {"duration": 500, "redraw": True},
+                              "fromcurrent": True}]),
+            dict(label="Pause", method="animate",
+                 args=[[None], {"mode": "immediate", "frame": {"duration": 0}}]),
+        ])],
         sliders=[dict(steps=[dict(
-            method="animate", label=f"{window.start_ns:g}-{window.end_ns:g}",
-            args=[[str(window.index)], {"mode": "immediate", "frame": {"duration": 0}}],
-        ) for window in result.windows])],
+            method="animate", label=f"{window.start:g}-{window.end:g}",
+            args=[[str(window.index)], {"mode": "immediate", "frame": {"duration": 0},
+                                        "transition": {"duration": 0}}],
+        ) for window in windows], currentvalue={"prefix": "Window (ns): "})],
     )
     return fig
 
 
-def make_atom_figure(result: AnalysisResult, window_index: int):
-    """Overlay a window's surfaces with circular-mean XY atom positions."""
-    go = _go()
-    import MDAnalysis as mda
-
-    window = _window(result, window_index)
-    frame_indices = [f.frame_index for f in result.memberships if f.window_index == window_index]
-    if not frame_indices:
-        raise ValueError(f"window {window_index} has no frames")
-    universe = mda.Universe(str(result.topology), str(result.trajectory))
-    n_atoms = len(universe.atoms)
-    sin_sum = np.zeros((n_atoms, 2))
-    cos_sum = np.zeros((n_atoms, 2))
-    z_sum = np.zeros(n_atoms)
-    for index in frame_indices:
-        positions_nm = universe.trajectory[index].positions * 0.1
-        theta = 2 * np.pi * np.mod(positions_nm[:, :2], result.box_nm[:2]) / result.box_nm[:2]
-        sin_sum += np.sin(theta)
-        cos_sum += np.cos(theta)
-        z_sum += positions_nm[:, 2]
-    mean_xy = np.mod(np.arctan2(sin_sum, cos_sum), 2 * np.pi) * result.box_nm[:2] / (2 * np.pi)
-    names = np.asarray(universe.atoms.names).astype(str)
-    colors = np.full(n_atoms, "silver", dtype=object)
-    colors[np.char.startswith(names, "C")] = "orange"
-    colors[np.char.startswith(names, "O")] = "limegreen"
-    colors[names == "OH"] = "red"
-    atoms = go.Scatter3d(
-        x=mean_xy[:, 0], y=mean_xy[:, 1], z=z_sum / len(frame_indices),
-        mode="markers", marker=dict(size=2, color=colors), name="averaged atoms",
-    )
-    return go.Figure(
-        data=[atoms, *_traces(result, window, show_aggregates=False)],
-        layout=_layout(result, f"Averaged atoms and surfaces: {window.start_ns:g}-{window.end_ns:g} ns"),
-    )
-
-
 def save_gif(result: AnalysisResult, path: str | Path, fps: float = 2.0) -> Path:
-    """Render window surfaces as a GIF; requires a working Kaleido renderer."""
+    """Render the window sequence as a GIF (requires Kaleido)"""
     if not np.isfinite(fps) or fps <= 0:
         raise ValueError("fps must be positive and finite")
-    go = _go()
     try:
         import imageio.v2 as imageio
     except ImportError as exc:
@@ -209,9 +185,9 @@ def save_gif(result: AnalysisResult, path: str | Path, fps: float = 2.0) -> Path
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     with imageio.get_writer(target, mode="I", duration=1.0 / fps) as writer:
-        for window in result.windows:
-            fig = go.Figure(data=_traces(result, window),
-                            layout=_layout(result, _title(result, window)))
+        for window in (w for w in result.windows if w.complete):
+            fig = go.Figure(data=_surface_traces(result, window),
+                            layout=_figure_layout(result, _window_title(window)))
             try:
                 png = fig.to_image(format="png", width=900, height=700, scale=1)
             except Exception as exc:

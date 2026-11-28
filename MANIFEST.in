@@ -1,2 +1,2 @@
 include CITATION.cff
-recursive-include examples *.py
+prune examples

@@ -1,4 +1,4 @@
-"""Periodic XY interpolation and area of a height-field surface."""
+"""Interpolation, smoothing, and triangulation of periodic height fields"""
 
 import numpy as np
 from scipy.interpolate import LinearNDInterpolator
@@ -7,29 +7,29 @@ from scipy.spatial import Delaunay, QhullError
 
 
 def interpolate_surface(
-    points_nm: np.ndarray,
-    box_nm: np.ndarray,
-    grid_x_nm: np.ndarray,
-    grid_y_nm: np.ndarray,
+    points: np.ndarray,
+    box: np.ndarray,
+    grid_x: np.ndarray,
+    grid_y: np.ndarray,
     smoothing_sigma: float | tuple[float, float],
 ) -> np.ndarray:
-    """Interpolate a periodic XY height field; return all-NaN if degenerate."""
-    shape = grid_x_nm.shape
+    """Triangulate the COM heights across periodic XY copies"""
+    shape = grid_x.shape
     invalid = np.full(shape, np.nan, dtype=np.float64)
-    if len(points_nm) < 3 or not np.all(np.isfinite(points_nm)):
+    if len(points) < 3 or not np.all(np.isfinite(points)):
         return invalid
 
-    xy = np.mod(points_nm[:, :2], box_nm[:2])
+    xy = np.mod(points[:, :2], box[:2])
     if np.linalg.matrix_rank(xy - xy[0]) < 2:
         return invalid
     offsets = np.array(
         [(dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)], dtype=float
-    ) * box_nm[:2]
+    ) * box[:2]
     tiled_xy = (xy[None, :, :] + offsets[:, None, :]).reshape(-1, 2)
-    tiled_z = np.tile(points_nm[:, 2], 9)
+    tiled_z = np.tile(points[:, 2], 9)
     try:
         tri = Delaunay(tiled_xy)
-        values = np.asarray(LinearNDInterpolator(tri, tiled_z)(grid_x_nm, grid_y_nm))
+        values = np.asarray(LinearNDInterpolator(tri, tiled_z)(grid_x, grid_y))
     except QhullError:
         return invalid
 
@@ -37,13 +37,13 @@ def interpolate_surface(
 
 
 def smooth_surface(
-    surface_nm: np.ndarray, smoothing_sigma: float | tuple[float, float]
+    surface: np.ndarray, smoothing_sigma: float | tuple[float, float]
 ) -> np.ndarray:
-    """Periodically smooth an already interpolated grid without retriangulation."""
-    values = np.asarray(surface_nm, dtype=float)
+    """Apply a wrapped Gaussian filter to an interpolated height grid"""
+    values = np.asarray(surface, dtype=float)
     if values.ndim != 2 or min(values.shape) < 2:
         raise ValueError("surface must be a two-dimensional grid of at least 2x2")
-    # The grid includes both 0 and L. Filter only unique periodic samples.
+    # Leave out the duplicate edge before wrapping the filter
     core = values[:-1, :-1].copy()
     if smoothing_sigma:
         valid = np.isfinite(core)
@@ -61,50 +61,66 @@ def smooth_surface(
     return periodic
 
 
-def surface_area_nm2(
-    grid_x_nm: np.ndarray, grid_y_nm: np.ndarray, surface_nm: np.ndarray
+def surface_area(
+    grid_x: np.ndarray, grid_y: np.ndarray, surface: np.ndarray
 ) -> float:
-    """Sum 3D areas of two triangles per grid cell; incomplete grids are invalid."""
+    """Area of the two triangles in each XY grid cell"""
     if (
-        surface_nm.shape != grid_x_nm.shape
-        or surface_nm.shape != grid_y_nm.shape
-        or min(surface_nm.shape) < 2
-        or not np.all(np.isfinite(surface_nm))
+        surface.shape != grid_x.shape
+        or surface.shape != grid_y.shape
+        or min(surface.shape) < 2
+        or not np.all(np.isfinite(surface))
     ):
         return float("nan")
-    p = np.stack((grid_x_nm, grid_y_nm, surface_nm), axis=-1)
+    p = np.stack((grid_x, grid_y, surface), axis=-1)
     p00, p10, p01, p11 = p[:-1, :-1], p[:-1, 1:], p[1:, :-1], p[1:, 1:]
     a = np.linalg.norm(np.cross(p10 - p00, p01 - p00), axis=-1)
     b = np.linalg.norm(np.cross(p01 - p11, p10 - p11), axis=-1)
     return float(0.5 * np.sum(a + b))
 
 
+def periodic_vertex_areas(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+    """Assign one third of each triangle's area to its three vertices"""
+    ny, nx = z.shape[0] - 1, z.shape[1] - 1
+    p = np.stack((x, y, z), axis=-1)
+    a = .5 * np.linalg.norm(np.cross(p[:-1, 1:] - p[:-1, :-1],
+                                      p[1:, :-1] - p[:-1, :-1]), axis=-1)
+    b = .5 * np.linalg.norm(np.cross(p[1:, :-1] - p[1:, 1:],
+                                      p[:-1, 1:] - p[1:, 1:]), axis=-1)
+    jj, ii = np.indices((ny, nx))
+    weights = np.zeros((ny, nx), dtype=float)
+    for area, vertices in ((a, ((0, 0), (0, 1), (1, 0))),
+                           (b, ((1, 1), (1, 0), (0, 1)))):
+        for dy, dx in vertices:
+            np.add.at(weights, ((jj + dy) % ny, (ii + dx) % nx), area / 3)
+    return weights
+
+
 def surface_normals(
-    grid_x_nm: np.ndarray,
-    grid_y_nm: np.ndarray,
-    surface_nm: np.ndarray,
+    grid_x: np.ndarray,
+    grid_y: np.ndarray,
+    surface: np.ndarray,
     *,
     side: str = "upper",
 ) -> np.ndarray:
-    """Area-weighted unit vertex normals of the periodic triangulated surface.
+    """Vertex normals from the surrounding periodic triangles
 
-    The upper normals have positive Z; lower normals point in the opposite
-    direction. A vertex needs all six incident periodic triangles to be valid.
-    The duplicate last row/column exactly repeats the first row/column.
+    Flip the lower-surface normals toward negative Z. The last row and column
+    repeat the first so that the exported grid closes at the periodic seam
     """
     if side not in ("upper", "lower"):
         raise ValueError("side must be 'upper' or 'lower'")
-    shape = surface_nm.shape
+    shape = surface.shape
     invalid = np.full((*shape, 3), np.nan, dtype=float)
     if (
-        grid_x_nm.shape != shape or grid_y_nm.shape != shape
+        grid_x.shape != shape or grid_y.shape != shape
         or len(shape) != 2 or min(shape) < 2
-        or not np.allclose(surface_nm[0], surface_nm[-1], equal_nan=True)
-        or not np.allclose(surface_nm[:, 0], surface_nm[:, -1], equal_nan=True)
+        or not np.allclose(surface[0], surface[-1], equal_nan=True)
+        or not np.allclose(surface[:, 0], surface[:, -1], equal_nan=True)
     ):
         return invalid
 
-    p = np.stack((grid_x_nm, grid_y_nm, surface_nm), axis=-1)
+    p = np.stack((grid_x, grid_y, surface), axis=-1)
     p00, p10, p01, p11 = p[:-1, :-1], p[:-1, 1:], p[1:, :-1], p[1:, 1:]
     cross_a = np.cross(p10 - p00, p01 - p00)
     cross_b = np.cross(p01 - p11, p10 - p11)

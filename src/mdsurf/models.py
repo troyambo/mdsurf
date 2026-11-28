@@ -1,4 +1,4 @@
-"""Public configuration and in-memory results. All coordinates are in nm."""
+"""Settings and result records for trajectory analysis"""
 
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,51 +8,84 @@ import numpy as np
 
 @dataclass(frozen=True, slots=True)
 class AnalysisConfig:
-    window_ns: float = 3.0
-    dbscan_eps_nm: float = 1.0
+    """Window in ns, distances and smoothing width in nm"""
+
+    window: float = 3.0
+    dbscan_eps: float = 1.0
     dbscan_min_samples: int = 5
     grid_size: int = 100
-    smoothing_sigma: float = 1.5
-    smoothing_width_nm: float | None = None
-    aggregate_cutoff_nm: float = 1.0
+    smoothing_width: float = 0.8
+    aggregate_cutoff: float = 1.0
     min_micelle_size: int = 5
 
     def __post_init__(self) -> None:
-        if not np.isfinite(self.window_ns) or self.window_ns <= 0:
-            raise ValueError("window_ns must be positive and finite")
-        if not np.isfinite(self.dbscan_eps_nm) or self.dbscan_eps_nm <= 0:
-            raise ValueError("dbscan_eps_nm must be positive and finite")
+        if not np.isfinite(self.window) or self.window <= 0:
+            raise ValueError("window must be positive and finite")
+        if not np.isfinite(self.dbscan_eps) or self.dbscan_eps <= 0:
+            raise ValueError("dbscan_eps must be positive and finite")
         if self.dbscan_min_samples < 1:
             raise ValueError("dbscan_min_samples must be at least 1")
         if self.grid_size < 2:
             raise ValueError("grid_size must be at least 2")
-        if not np.isfinite(self.smoothing_sigma) or self.smoothing_sigma < 0:
-            raise ValueError("smoothing_sigma must be nonnegative and finite")
-        if self.smoothing_width_nm is not None and (
-            not np.isfinite(self.smoothing_width_nm) or self.smoothing_width_nm < 0
-        ):
-            raise ValueError("smoothing_width_nm must be nonnegative and finite")
-        if not np.isfinite(self.aggregate_cutoff_nm) or self.aggregate_cutoff_nm <= 0:
-            raise ValueError("aggregate_cutoff_nm must be positive and finite")
+        if not np.isfinite(self.smoothing_width) or self.smoothing_width < 0:
+            raise ValueError("smoothing_width must be nonnegative and finite")
+        if not np.isfinite(self.aggregate_cutoff) or self.aggregate_cutoff <= 0:
+            raise ValueError("aggregate_cutoff must be positive and finite")
         if self.min_micelle_size < 2:
             raise ValueError("min_micelle_size must be at least 2")
 
 
-@dataclass(slots=True)
-class FrameMembership:
-    """Arrays in topology residue order; side 1=upper, 0=lower.
+@dataclass(frozen=True)
+class FrameConfig:
+    """Distances and smoothing width in nm for individual frames"""
 
-    The DBSCAN labels are independent for each side and each frame. ``inlier``
-    identifies the largest non-noise cluster of that side. A non-inlier with
-    label -1 is noise; other non-inliers belong to smaller clusters.
+    smoothing_width: float
+    grid_size: int = 100
+    dbscan_eps: float = 1.0
+    dbscan_min_samples: int = 5
+
+    def __post_init__(self) -> None:
+        if not np.isfinite(self.smoothing_width) or self.smoothing_width < 0:
+            raise ValueError("smoothing_width must be nonnegative and finite")
+        if self.grid_size < 3 or self.dbscan_min_samples < 1:
+            raise ValueError("grid_size must be >=3 and dbscan_min_samples >=1")
+        if not np.isfinite(self.dbscan_eps) or self.dbscan_eps <= 0:
+            raise ValueError("dbscan_eps must be positive and finite")
+
+
+@dataclass
+class FrameSurface:
+    """One frame: time in ps, lengths in nm, areas in nm²"""
+
+    time: float
+    x: np.ndarray
+    y: np.ndarray
+    box: np.ndarray
+    upper_height: np.ndarray
+    lower_height: np.ndarray
+    upper_normals: np.ndarray
+    lower_normals: np.ndarray
+    upper_vertex_area: np.ndarray
+    lower_vertex_area: np.ndarray
+    upper_area: float
+    lower_area: float
+
+
+@dataclass(slots=True)
+class FrameMolecules:
+    """Molecule positions (nm) and layer assignments for one frame
+
+    Arrays follow topology residue order. ``side`` is 1 for the upper layer,
+    0 for the lower. DBSCAN labels are local to each side and frame; ``inlier``
+    marks the largest cluster on that side
     """
 
     frame_index: int
-    time_ns: float  # Relative to the first trajectory frame.
+    time: float  # ns relative to the first frame
     window_index: int
-    residue_indices: np.ndarray  # Stable, zero-based topology indices.
-    resids: np.ndarray  # Original topology resid values; not necessarily unique.
-    positions_nm: np.ndarray
+    residue_indices: np.ndarray  # Zero-based topology order
+    resids: np.ndarray  # Original residue IDs, which need not be unique
+    positions: np.ndarray
     side: np.ndarray
     cluster_label: np.ndarray
     inlier: np.ndarray
@@ -61,9 +94,9 @@ class FrameMembership:
 
 
 @dataclass(slots=True)
-class AggregateRecord:
+class Aggregate:
     frame_index: int
-    time_ns: float
+    time: float
     window_index: int
     aggregate_id: int
     kind: str
@@ -74,23 +107,25 @@ class AggregateRecord:
 
 @dataclass(slots=True)
 class WindowResult:
+    """One window: times in ns, heights in nm, areas in nm²"""
+
     index: int
-    start_ns: float
-    end_ns: float
+    start: float
+    end: float
     complete: bool
     n_frames: int
-    upper_surface_nm: np.ndarray
-    lower_surface_nm: np.ndarray
-    area_upper_nm2: float
-    area_lower_nm2: float
+    upper_surface: np.ndarray
+    lower_surface: np.ndarray
+    area_upper: float
+    area_lower: float
     molecules_upper: float
     molecules_lower: float
-    adsorption_upper_nm2: float
-    adsorption_lower_nm2: float
-    area_upper_frame_mean_nm2: float = float("nan")
-    area_lower_frame_mean_nm2: float = float("nan")
-    adsorption_upper_frame_mean_nm2: float = float("nan")
-    adsorption_lower_frame_mean_nm2: float = float("nan")
+    adsorption_upper: float
+    adsorption_lower: float
+    area_upper_frame_mean: float = float("nan")
+    area_lower_frame_mean: float = float("nan")
+    adsorption_upper_frame_mean: float = float("nan")
+    adsorption_lower_frame_mean: float = float("nan")
     valid_area_frames_upper: int = 0
     valid_area_frames_lower: int = 0
     upper_normals: np.ndarray | None = None
@@ -101,15 +136,17 @@ class WindowResult:
 
 @dataclass(slots=True)
 class FrameMetrics:
+    """One frame: time in ns, areas in nm², adsorption in molecules/nm²"""
+
     frame_index: int
-    time_ns: float
+    time: float
     window_index: int
     molecules_upper: int
     molecules_lower: int
-    area_upper_nm2: float
-    area_lower_nm2: float
-    adsorption_upper_nm2: float
-    adsorption_lower_nm2: float
+    area_upper: float
+    area_lower: float
+    adsorption_upper: float
+    adsorption_lower: float
     micelle_count: int = 0
     micellar_molecules: int = 0
     monomer_count: int = 0
@@ -118,29 +155,25 @@ class FrameMetrics:
 
 @dataclass(slots=True)
 class AnalysisResult:
+    """Results kept in memory until ``write_report`` is called"""
+
     config: AnalysisConfig
     topology: Path
     trajectory: Path
-    box_nm: np.ndarray
-    grid_x_nm: np.ndarray
-    grid_y_nm: np.ndarray
-    time_origin_ns: float
-    sample_interval_ns: float | None
+    box: np.ndarray
+    grid_x: np.ndarray
+    grid_y: np.ndarray
+    time_origin: float
+    sample_interval: float | None
     windows: list[WindowResult]
-    memberships: list[FrameMembership]
+    memberships: list[FrameMolecules]
     frame_metrics: list[FrameMetrics] = field(default_factory=list)
-    aggregates: list[AggregateRecord] = field(default_factory=list)
+    aggregates: list[Aggregate] = field(default_factory=list)
 
     def write_report(
         self, output_dir: str | Path, *, progress: bool = False,
-        validate_smoothing: bool = False,
     ) -> Path:
-        """Write numeric reports and static plots into ``output_dir``."""
+        """Save tables, surfaces, and summary plots in ``output_dir``"""
         from .report import write_report
 
-        output = write_report(self, output_dir, progress=progress)
-        if validate_smoothing:
-            from .diagnostics import write_smoothing_diagnostics
-
-            write_smoothing_diagnostics(self, output, progress=progress)
-        return output
+        return write_report(self, output_dir, progress=progress)

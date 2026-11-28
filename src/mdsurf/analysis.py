@@ -1,49 +1,53 @@
-"""Trajectory processing, time windows, and adsorption calculations."""
+"""Surface reconstruction for individual frames and time windows"""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
+from typing import Iterator
 
 import MDAnalysis as mda
 import numpy as np
 from tqdm import tqdm
 
 from .clustering import classify_frame, cluster_aggregates
-from .geometry import interpolate_surface, surface_area_nm2, surface_normals
+from .geometry import interpolate_surface, periodic_vertex_areas, surface_area, surface_normals
 from .models import (
-    AggregateRecord, AnalysisConfig, AnalysisResult, FrameMembership, FrameMetrics, WindowResult,
+    Aggregate, AnalysisConfig, AnalysisResult, FrameConfig, FrameMolecules, FrameMetrics,
+    FrameSurface, WindowResult,
 )
 
 
 @dataclass(slots=True)
-class _WindowAccumulator:
+class _WinSumm:
     upper_sum: np.ndarray
     lower_sum: np.ndarray
-    upper_valid: np.ndarray
-    lower_valid: np.ndarray
     n_frames: int = 0
     n_upper: int = 0
     n_lower: int = 0
-    upper_areas: list[float] = field(default_factory=list)
-    lower_areas: list[float] = field(default_factory=list)
-    upper_adsorptions: list[float] = field(default_factory=list)
-    lower_adsorptions: list[float] = field(default_factory=list)
     n_micelles: int = 0
     n_micellar_molecules: int = 0
 
 
-def _finite_mean(values: list[float]) -> float:
+@dataclass(slots=True)
+class _FrameData:
+    index: int
+    time: float
+    box: np.ndarray
+    grid_x: np.ndarray
+    grid_y: np.ndarray
+    resids: np.ndarray
+    positions: np.ndarray
+    side: np.ndarray
+    labels: np.ndarray
+    inlier: np.ndarray
+    lower_surface: np.ndarray
+    upper_surface: np.ndarray
+
+
+def _mean_finite(values: list[float]) -> float:
     finite = np.asarray(values, dtype=float)
     finite = finite[np.isfinite(finite)]
     return float(np.mean(finite)) if len(finite) else float("nan")
-
-
-def _smoothing_sigma(config: AnalysisConfig, box_nm: np.ndarray) -> float | tuple[float, float]:
-    """Convert a physical Gaussian width to grid cells (Y, X)."""
-    if config.smoothing_width_nm is None:
-        return config.smoothing_sigma
-    spacing = box_nm[:2] / (config.grid_size - 1)
-    return (config.smoothing_width_nm / spacing[1],
-            config.smoothing_width_nm / spacing[0])
 
 
 def _validate_box(dimensions: np.ndarray, reference_angstrom: np.ndarray | None) -> np.ndarray:
@@ -59,94 +63,54 @@ def _validate_box(dimensions: np.ndarray, reference_angstrom: np.ndarray | None)
     return dims
 
 
-def _average(sum_grid: np.ndarray, count_grid: np.ndarray) -> np.ndarray:
-    return np.divide(
-        sum_grid,
-        count_grid,
-        out=np.full(sum_grid.shape, np.nan, dtype=float),
-        where=count_grid > 0,
-    )
-
-
-def _window_index(elapsed_ns: float, window_ns: float) -> int:
-    ratio = elapsed_ns / window_ns
+def _window_index(elapsed: float, window: float) -> int:
+    ratio = elapsed / window
     if np.isclose(ratio, round(ratio), rtol=0, atol=1e-9):
         ratio = float(round(ratio))
     return int(np.floor(ratio))
 
 
-def _window_complete(index: int, window_ns: float, sampled_end_ns: float) -> bool:
-    return sampled_end_ns >= (index + 1) * window_ns - 1e-7
+def _window_complete(index: int, window: float, sampled_end: float) -> bool:
+    return sampled_end >= (index + 1) * window - 1e-7
 
 
-def _residue_centers_nm(
+def _residue_centers(
     positions_angstrom: np.ndarray,
     masses: np.ndarray,
     atom_resindices: np.ndarray,
     anchor_indices: np.ndarray,
     box_angstrom: np.ndarray,
 ) -> np.ndarray:
-    """Mass centers of compact residues reconstructed across XY boundaries.
-
-    Every atom is moved to the closest XY image of its residue's first atom.
-    Residues wider than half the box cannot be reconstructed unambiguously by
-    this bond-free method and are rejected. Z periodicity is not supported.
-    """
+    """Mass-weighted centers, joining molecules split across the box edges"""
     positions = np.asarray(positions_angstrom, dtype=np.float64)
-    n_residues = len(anchor_indices)
-    if not np.all(np.isfinite(positions)):
+    if not np.isfinite(positions).all():
         raise ValueError("atom coordinates contain non-finite values")
-    if np.any(positions[:, 2] < -1e-4) or np.any(positions[:, 2] > box_angstrom[2] + 1e-4):
-        raise ValueError("atoms outside the Z box: periodic Z layer handling is unsupported")
-
-    anchors = positions[anchor_indices[atom_resindices], :2]
-    delta_xy = positions[:, :2] - anchors
-    delta_xy -= box_angstrom[:2] * np.rint(delta_xy / box_angstrom[:2])
-    whole_xy = anchors + delta_xy
-
-    minima = np.full((n_residues, 3), np.inf)
-    maxima = np.full((n_residues, 3), -np.inf)
-    whole = np.column_stack((whole_xy, positions[:, 2]))
-    np.minimum.at(minima, atom_resindices, whole)
-    np.maximum.at(maxima, atom_resindices, whole)
-    spans = maxima - minima
-    ambiguous_xy = np.flatnonzero(np.any(spans[:, :2] >= box_angstrom[:2] / 2, axis=1))
-    if len(ambiguous_xy):
-        raise ValueError(
-            f"residue index {ambiguous_xy[0]} spans half the XY box; "
-            "provide whole molecules or bond-based unwrapping"
-        )
-    if np.any(spans[:, 2] > box_angstrom[2] / 2):
-        raise ValueError("a residue crosses the periodic Z boundary, which is unsupported")
-
+    n_residues = len(anchor_indices)
+    anchors = positions[anchor_indices[atom_resindices]]
+    delta = positions - anchors
+    delta -= box_angstrom * np.rint(delta / box_angstrom)
+    whole = anchors + delta
     residue_masses = np.bincount(atom_resindices, weights=masses, minlength=n_residues)
     centers = np.column_stack([
         np.bincount(atom_resindices, weights=masses * whole[:, axis], minlength=n_residues)
         / residue_masses
         for axis in range(3)
     ])
-    centers[:, :2] = np.mod(centers[:, :2], box_angstrom[:2])
-    return centers * 0.1
+    return np.mod(centers, box_angstrom) * 0.1
 
 
-def analyze(
+def _iter_frame_data(
     topology: str | Path,
     trajectory: str | Path,
-    config: AnalysisConfig | None = None,
+    config: AnalysisConfig | FrameConfig,
     *,
+    stride: int = 1,
+    start: float | None = None,
+    stop: float | None = None,
     progress: bool = False,
-) -> AnalysisResult:
-    """Analyze a surfactant-only GRO/XTC trajectory.
-
-    No files are written. Frame times in results are relative to the first
-    trajectory frame. The full per-frame membership history is kept in memory;
-    call ``result.write_report(path)`` to export it. Set ``progress=True`` to
-    display frame progress on stderr (COM and surface processing share a pass).
-    Split molecules are reconstructed in XY if they are shorter than half the
-    box; periodic Z crossings are explicitly unsupported.
-    """
-    config = config if config is not None else AnalysisConfig()
-    top, traj = Path(topology).expanduser().resolve(), Path(trajectory).expanduser().resolve()
+) -> Iterator[_FrameData]:
+    top = Path(topology).expanduser().resolve()
+    traj = Path(trajectory).expanduser().resolve()
     for path in (top, traj):
         if not path.is_file():
             raise FileNotFoundError(f"input file not found: {path}")
@@ -157,74 +121,121 @@ def analyze(
     if len(universe.residues) == 0 or len(universe.trajectory) == 0:
         raise ValueError("trajectory must contain at least one frame and one residue")
     try:
-        masses = universe.atoms.masses
+        masses = np.asarray(universe.atoms.masses)
     except mda.exceptions.NoDataError as exc:
         raise ValueError("topology has no atom masses; molecular COM cannot be calculated") from exc
     if not np.all(np.isfinite(masses)) or np.any(masses <= 0):
         raise ValueError("all atoms need positive finite masses for molecular COM")
 
-    first = universe.trajectory[0]
-    initial_box = _validate_box(first.dimensions, None)
-    box_nm = initial_box[:3] * 0.1
-    x = np.linspace(0.0, box_nm[0], config.grid_size)
-    y = np.linspace(0.0, box_nm[1], config.grid_size)
+    reference = _validate_box(universe.trajectory[0].dimensions, None)
+    box = reference[:3] * 0.1
+    x = np.linspace(0.0, box[0], config.grid_size)
+    y = np.linspace(0.0, box[1], config.grid_size)
     grid_x, grid_y = np.meshgrid(x, y)
-    origin_ns = float(first.time / 1000.0)
-    if not np.isfinite(origin_ns):
-        raise ValueError("frame time is not finite")
+    spacing = box[:2] / (config.grid_size - 1)
+    sigma = (config.smoothing_width / spacing[1],
+             config.smoothing_width / spacing[0])
     resids = np.asarray(universe.residues.resids).copy()
-    residue_indices = np.arange(len(resids), dtype=np.int32)
     atom_resindices = np.asarray(universe.atoms.resindices, dtype=np.int32)
-    anchor_indices = np.array([r.atoms.indices[0] for r in universe.residues], dtype=np.int32)
-    window_data: dict[int, _WindowAccumulator] = {}
-    memberships: list[FrameMembership] = []
-    frame_metrics: list[FrameMetrics] = []
-    aggregates: list[AggregateRecord] = []
-    times: list[float] = []
-    smoothing_sigma = _smoothing_sigma(config, box_nm)
-
+    anchors = np.array([r.atoms.indices[0] for r in universe.residues], dtype=np.int32)
     frames = tqdm(
-        universe.trajectory,
-        total=len(universe.trajectory),
+        universe.trajectory[::stride],
+        total=(len(universe.trajectory) + stride - 1) // stride,
         desc="COM, clusters and surfaces",
         unit="frame",
         disable=not progress,
     )
-    for frame_index, ts in enumerate(frames):
-        _validate_box(ts.dimensions, initial_box)
-        elapsed_ns = float(ts.time / 1000.0 - origin_ns)
-        if not np.isfinite(elapsed_ns) or elapsed_ns < -1e-9:
-            raise ValueError(f"invalid trajectory time at frame {frame_index}")
-        if times and elapsed_ns <= times[-1]:
-            raise ValueError("trajectory frame times must be strictly increasing")
-        times.append(elapsed_ns)
-        window_index = _window_index(elapsed_ns, config.window_ns)
-        if window_index not in window_data:
-            window_data[window_index] = _WindowAccumulator(
-                np.zeros_like(grid_x), np.zeros_like(grid_x),
-                np.zeros(grid_x.shape, dtype=np.int32),
-                np.zeros(grid_x.shape, dtype=np.int32),
-            )
-        acc = window_data[window_index]
+    previous_time = -np.inf
+    expected_interval: float | None = None
+    for index, ts in enumerate(frames):
+        time = float(ts.time)
+        if not np.isfinite(time) or time <= previous_time:
+            raise ValueError(f"invalid trajectory time at frame {index}")
+        if isinstance(config, AnalysisConfig) and index > 0:
+            interval = (time - previous_time) / 1000.0
+            if expected_interval is None:
+                expected_interval = interval
+                if interval > config.window * (1 + 1e-9):
+                    raise ValueError("window must not be shorter than the sampling interval")
+            elif not np.isclose(interval, expected_interval, rtol=1e-4, atol=1e-7):
+                raise ValueError(f"irregular trajectory sampling at frame {index}")
+        previous_time = time
+        if start is not None and time < start:
+            continue
+        if stop is not None and time >= stop:
+            break
+        _validate_box(ts.dimensions, reference)
         try:
-            positions = _residue_centers_nm(
-                universe.atoms.positions, masses, atom_resindices, anchor_indices,
-                initial_box[:3],
+            positions = _residue_centers(
+                universe.atoms.positions, masses, atom_resindices, anchors, reference[:3],
             )
         except ValueError as exc:
-            raise ValueError(f"cannot calculate residue COM at frame {frame_index}: {exc}") from exc
-        if positions.shape != (len(resids), 3):
-            raise ValueError("residue COM count differs from topology residue count")
+            raise ValueError(f"cannot calculate residue COM at frame {index}: {exc}") from exc
         side, labels, inlier = classify_frame(
-            positions, box_nm, config.dbscan_eps_nm, config.dbscan_min_samples
+            positions, box, config.dbscan_eps, config.dbscan_min_samples
         )
+        for layer in (0, 1):
+            selected = positions[(side == layer) & inlier]
+            surface = interpolate_surface(selected, box, grid_x, grid_y, sigma)
+            if not np.isfinite(surface).all():
+                raise ValueError(f"incomplete surface at frame {index}, side {layer}")
+            if layer == 0:
+                lower_surface = surface
+            else:
+                upper_surface = surface
+        yield _FrameData(
+            index, time, box, grid_x, grid_y, resids, positions, side, labels,
+            inlier, lower_surface, upper_surface,
+        )
+
+
+def analyze(
+    topology: str | Path,
+    trajectory: str | Path,
+    config: AnalysisConfig | None = None,
+    *,
+    progress: bool = False,
+) -> AnalysisResult:
+    """Reconstruct the two monolayers in successive time windows
+
+    Times are relative to the first trajectory frame. This call keeps the
+    per-frame membership records in memory and writes nothing; use
+    ``result.write_report(path)`` to save them
+    """
+    config = config if config is not None else AnalysisConfig()
+    top, traj = Path(topology).expanduser().resolve(), Path(trajectory).expanduser().resolve()
+    frame_stream = _iter_frame_data(top, traj, config, progress=progress)
+    first = next(frame_stream)
+    box = first.box
+    grid_x, grid_y = first.grid_x, first.grid_y
+    origin = first.time / 1000.0
+    resids = first.resids
+    residue_indices = np.arange(len(resids), dtype=np.int32)
+    window_data: dict[int, _WinSumm] = {}
+    memberships: list[FrameMolecules] = []
+    frame_metrics: list[FrameMetrics] = []
+    aggregates: list[Aggregate] = []
+    times: list[float] = []
+
+    for frame in chain((first,), frame_stream):
+        frame_index = frame.index
+        elapsed = frame.time / 1000.0 - origin
+        times.append(elapsed)
+        window_index = _window_index(elapsed, config.window)
+        if window_index not in window_data:
+            window_data[window_index] = _WinSumm(
+                np.zeros_like(grid_x), np.zeros_like(grid_x),
+            )
+        acc = window_data[window_index]
+        positions = frame.positions
+        side, labels, inlier = frame.side, frame.labels, frame.inlier
         aggregate_id, aggregate_kind, components = cluster_aggregates(
-            positions, box_nm, ~inlier, config.aggregate_cutoff_nm, config.min_micelle_size
+            positions, box, ~inlier, config.aggregate_cutoff, config.min_micelle_size
         )
         for members in components:
-            aggregates.append(AggregateRecord(
+            aggregates.append(Aggregate(
                 frame_index=frame_index,
-                time_ns=elapsed_ns,
+                time=elapsed,
                 window_index=window_index,
                 aggregate_id=int(aggregate_id[members[0]]),
                 kind=str(aggregate_kind[members[0]]),
@@ -241,8 +252,8 @@ def analyze(
             1 < len(members) < config.min_micelle_size for members in components
         )
         memberships.append(
-            FrameMembership(
-                frame_index, elapsed_ns, window_index, residue_indices, resids,
+            FrameMolecules(
+                frame_index, elapsed, window_index, residue_indices, resids,
                 positions.astype(np.float32), side, labels, inlier,
                 aggregate_id, aggregate_kind,
             )
@@ -250,78 +261,70 @@ def analyze(
         acc.n_frames += 1
         acc.n_micelles += micelle_count
         acc.n_micellar_molecules += micellar_molecules
-        frame_areas: dict[int, float] = {}
-        frame_counts: dict[int, int] = {}
-        for value, sum_grid, valid_grid in (
-            (1, acc.upper_sum, acc.upper_valid), (0, acc.lower_sum, acc.lower_valid)
+        for value, sum_grid, surface in (
+            (1, acc.upper_sum, frame.upper_surface),
+            (0, acc.lower_sum, frame.lower_surface),
         ):
             selected = positions[(side == value) & inlier]
-            frame_counts[value] = len(selected)
             if value:
                 acc.n_upper += len(selected)
+                upper_count = len(selected)
             else:
                 acc.n_lower += len(selected)
-            surface = interpolate_surface(
-                selected, box_nm, grid_x, grid_y, smoothing_sigma
-            )
-            area = surface_area_nm2(grid_x, grid_y, surface)
-            frame_areas[value] = area
+                lower_count = len(selected)
+            area = surface_area(grid_x, grid_y, surface)
             adsorption = len(selected) / area if np.isfinite(area) and area > 0 else float("nan")
             if value:
-                acc.upper_areas.append(area)
-                acc.upper_adsorptions.append(adsorption)
+                upper_area, upper_adsorption = area, adsorption
             else:
-                acc.lower_areas.append(area)
-                acc.lower_adsorptions.append(adsorption)
-            valid = np.isfinite(surface)
-            sum_grid[valid] += surface[valid]
-            valid_grid[valid] += 1
+                lower_area, lower_adsorption = area, adsorption
+            sum_grid += surface
         frame_metrics.append(FrameMetrics(
-            frame_index, elapsed_ns, window_index, frame_counts[1], frame_counts[0],
-            frame_areas[1], frame_areas[0],
-            acc.upper_adsorptions[-1], acc.lower_adsorptions[-1],
+            frame_index, elapsed, window_index, upper_count, lower_count,
+            upper_area, lower_area, upper_adsorption, lower_adsorption,
             micelle_count, micellar_molecules, monomer_count, subaggregate_count,
         ))
 
-    sample_interval_ns: float | None = None
+    sample_interval: float | None = None
     if len(times) >= 2:
         intervals = np.diff(times)
-        sample_interval_ns = float(np.median(intervals))
-        if not np.allclose(intervals, sample_interval_ns, rtol=1e-4, atol=1e-7):
-            raise ValueError("irregular trajectory sampling is not supported")
-        if sample_interval_ns > config.window_ns * (1 + 1e-9):
-            raise ValueError("window_ns must not be shorter than the sampling interval")
+        sample_interval = float(np.median(intervals))
 
     windows: list[WindowResult] = []
-    sampled_end = times[-1] + (sample_interval_ns or 0.0)
+    sampled_end = times[-1] + (sample_interval or 0.0)
     for index, acc in sorted(window_data.items()):
-        upper = _average(acc.upper_sum, acc.upper_valid)
-        lower = _average(acc.lower_sum, acc.lower_valid)
-        area_upper = surface_area_nm2(grid_x, grid_y, upper)
-        area_lower = surface_area_nm2(grid_x, grid_y, lower)
+        upper = acc.upper_sum / acc.n_frames
+        lower = acc.lower_sum / acc.n_frames
+        area_upper = surface_area(grid_x, grid_y, upper)
+        area_lower = surface_area(grid_x, grid_y, lower)
         molecules_upper = acc.n_upper / acc.n_frames
         molecules_lower = acc.n_lower / acc.n_frames
+        window_frames = [f for f in frame_metrics if f.window_index == index]
+        frame_areas_upper = [f.area_upper for f in window_frames]
+        frame_areas_lower = [f.area_lower for f in window_frames]
+        frame_adsorption_upper = [f.adsorption_upper for f in window_frames]
+        frame_adsorption_lower = [f.adsorption_lower for f in window_frames]
         windows.append(
             WindowResult(
                 index=index,
-                start_ns=index * config.window_ns,
-                end_ns=(index + 1) * config.window_ns,
-                complete=_window_complete(index, config.window_ns, sampled_end),
+                start=index * config.window,
+                end=(index + 1) * config.window,
+                complete=_window_complete(index, config.window, sampled_end),
                 n_frames=acc.n_frames,
-                upper_surface_nm=upper,
-                lower_surface_nm=lower,
-                area_upper_nm2=area_upper,
-                area_lower_nm2=area_lower,
+                upper_surface=upper,
+                lower_surface=lower,
+                area_upper=area_upper,
+                area_lower=area_lower,
                 molecules_upper=molecules_upper,
                 molecules_lower=molecules_lower,
-                adsorption_upper_nm2=(molecules_upper / area_upper if area_upper > 0 else float("nan")),
-                adsorption_lower_nm2=(molecules_lower / area_lower if area_lower > 0 else float("nan")),
-                area_upper_frame_mean_nm2=_finite_mean(acc.upper_areas),
-                area_lower_frame_mean_nm2=_finite_mean(acc.lower_areas),
-                adsorption_upper_frame_mean_nm2=_finite_mean(acc.upper_adsorptions),
-                adsorption_lower_frame_mean_nm2=_finite_mean(acc.lower_adsorptions),
-                valid_area_frames_upper=int(np.isfinite(acc.upper_areas).sum()),
-                valid_area_frames_lower=int(np.isfinite(acc.lower_areas).sum()),
+                adsorption_upper=(molecules_upper / area_upper if area_upper > 0 else float("nan")),
+                adsorption_lower=(molecules_lower / area_lower if area_lower > 0 else float("nan")),
+                area_upper_frame_mean=_mean_finite(frame_areas_upper),
+                area_lower_frame_mean=_mean_finite(frame_areas_lower),
+                adsorption_upper_frame_mean=_mean_finite(frame_adsorption_upper),
+                adsorption_lower_frame_mean=_mean_finite(frame_adsorption_lower),
+                valid_area_frames_upper=int(np.isfinite(frame_areas_upper).sum()),
+                valid_area_frames_lower=int(np.isfinite(frame_areas_lower).sum()),
                 upper_normals=surface_normals(grid_x, grid_y, upper, side="upper"),
                 lower_normals=surface_normals(grid_x, grid_y, lower, side="lower"),
                 micelles_mean_per_frame=acc.n_micelles / acc.n_frames,
@@ -329,6 +332,47 @@ def analyze(
             )
         )
     return AnalysisResult(
-        config, top, traj, box_nm, grid_x, grid_y, origin_ns,
-        sample_interval_ns, windows, memberships, frame_metrics, aggregates,
+        config, top, traj, box, grid_x, grid_y, origin,
+        sample_interval, windows, memberships, frame_metrics, aggregates,
     )
+
+
+def iter_surf(
+    topology: str | Path,
+    trajectory: str | Path,
+    config: FrameConfig,
+    *,
+    stride: int = 1,
+    start: float | None = None,
+    stop: float | None = None,
+) -> Iterator[FrameSurface]:
+    """Yield surfaces for selected frames without averaging them in time
+
+    Times are absolute trajectory times in ps. ``stop`` is excluded, and
+    ``stride`` counts source frames rather than picoseconds
+    """
+    if stride < 1:
+        raise ValueError("stride must be >=1")
+    for frame in _iter_frame_data(
+        topology, trajectory, config, stride=stride, start=start, stop=stop
+    ):
+        box = frame.box
+        gx, gy = frame.grid_x, frame.grid_y
+        lower, upper = frame.lower_surface, frame.upper_surface
+        if np.ptp(lower) > box[2] / 2 or np.ptp(upper) > box[2] / 2:
+            raise ValueError("surface spans more than half the Z box; check the Z seam")
+        lower_area = surface_area(gx, gy, lower)
+        upper_area = surface_area(gx, gy, upper)
+        lower_weights = periodic_vertex_areas(gx, gy, lower)
+        upper_weights = periodic_vertex_areas(gx, gy, upper)
+        lower_normals = surface_normals(gx, gy, lower, side="lower")[:-1, :-1]
+        upper_normals = surface_normals(gx, gy, upper, side="upper")[:-1, :-1]
+        if not np.isfinite(lower_normals).all() or not np.isfinite(upper_normals).all():
+            raise ValueError("surface normals are incomplete")
+        if np.any(upper[:-1, :-1] <= lower[:-1, :-1]):
+            raise ValueError("upper and lower surfaces cross in original Z coordinates")
+        yield FrameSurface(
+            frame.time, gx[0, :-1], gy[:-1, 0], box,
+            upper[:-1, :-1], lower[:-1, :-1], upper_normals, lower_normals,
+            upper_weights, lower_weights, upper_area, lower_area,
+        )

@@ -1,32 +1,29 @@
-"""Surfactant interfacial surface analysis from MD trajectories."""
+"""Reconstruct surfactant monolayer surfaces from MD trajectories"""
 
-from .analysis import analyze
-from .convergence import ConvergenceConfig, ConvergenceResult, run_convergence
-from .diagnostics import smoothing_diagnostics, write_smoothing_diagnostics
+from .analysis import analyze, iter_surf
+from .convergence import ConvergenceConfig, ConvergenceResult, run_conv
 from .geometry import surface_normals
-from .framewise import FrameConfig, FrameSurface, iter_surfaces, write_frames_netcdf
 from .models import (
-    AggregateRecord, AnalysisConfig, AnalysisResult, FrameMembership, FrameMetrics, WindowResult,
+    Aggregate, AnalysisConfig, AnalysisResult, FrameConfig, FrameMolecules, FrameMetrics,
+    FrameSurface, WindowResult,
 )
-from .report import write_report
+from .report import write_frames_netcdf, write_report
 
 __all__ = [
     "AnalysisConfig",
     "ConvergenceConfig",
     "ConvergenceResult",
-    "AggregateRecord",
+    "Aggregate",
     "AnalysisResult",
-    "FrameMembership",
+    "FrameMolecules",
     "FrameMetrics",
     "WindowResult",
     "analyze",
-    "run_convergence",
+    "run_conv",
     "write_report",
-    "smoothing_diagnostics",
-    "write_smoothing_diagnostics",
     "surface_normals",
     "FrameConfig",
     "FrameSurface",
-    "iter_surfaces",
+    "iter_surf",
     "write_frames_netcdf",
 ]
