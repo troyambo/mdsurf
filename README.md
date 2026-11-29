@@ -39,7 +39,7 @@ The report contains `windows.csv`, `frames.csv`, `membership.csv.gz`, `surfaces.
 
 Names of fields and output keys do not include units. In the Python API, `window`, `start`, `end`, `time_origin`, `sample_interval`, and the times in the windowed CSV files are in **ns**. `box`, `grid_x`, `grid_y`, heights, `dbscan_eps`, `aggregate_cutoff`, and `smoothing_width` are in **nm**. Areas are in **nm²**, adsorption in **molecules/nm²**, and normals have unit length. The `units` entry in `summary.json` records these units.
 
-`mdsurf converge` scans the DBSCAN radius on all frames, then checks aggregate distances at the selected radius. It tests smoothing widths on the finest grid and compares grid sizes at the selected width. The parameters used for its final full analysis are in `convergence_summary.json` under `selected_for_full_run`; `converged` marks provisional choices. CSV files contain the scan data and four PNG files show the main trends. The grid is selected by area stability; normal-angle differences are reported for you to inspect separately. Use a new output directory for each run.
+`mdsurf converge` scans the DBSCAN radius on all frames, then checks aggregate distances at the selected radius. It tests smoothing widths on the finest grid and compares grid sizes at the selected width. The parameters used for its final full analysis are in `convergence_summary.json` under `selected_for_full_run`; `converged` marks provisional choices. CSV files contain the scan data and four PNG files show the main trends. Use a new output directory for each run.
 
 ## Instantaneous surfaces
 
@@ -59,7 +59,7 @@ frames = iter_surf("surfactants.tpr", "surfactants.xtc",
 write_frames_netcdf(frames, "surfaces.nc")
 ```
 
-The NetCDF file stores absolute `time` in **ps**, unique periodic `x` and `y` nodes and heights in **nm**, all six dimensionless normal components, and vertex-area weights and total areas in **nm²**. Each NetCDF variable has a `units` attribute. With `grid_size=132`, the stored grid has 131×131 unique nodes; the repeated periodic edge is left out. Vertex-area weights sum to the triangulated area. Frames are written as they are processed rather than held in memory.
+The NetCDF file stores absolute `time` in **ps**, unique periodic `x` and `y` nodes and heights in **nm**, all six dimensionless normal components, and vertex-area weights and total areas in **nm²**. Each NetCDF variable has a `units` attribute. Vertex-area weights sum to the triangulated area. 
 
 Smoothing width affects both the apparent roughness and the area. The windowed analysis defaults to 0.8 nm, matching the included notebooks. Choose it for a new system with `mdsurf converge`, which checks held-out COM height error and how areas and normals change with width and grid spacing. The 0.5 nm shown in the commands is only an example.
 
