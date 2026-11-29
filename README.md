@@ -1,4 +1,7 @@
 # MDSurf
+<p align="center">
+  <img src="assets/ЛОГОТИП.png" alt="MDSurf" width="550">
+</p>
 
 MDSurf reconstructs the upper and lower surfactant monolayers from an molecular dynamics trajectory. It treats each interface as a periodic height field, then calculates its normals and triangulated area. You can reconstruct individual frames or average the height fields over time windows. The package also records which molecules belong to each layer and reports adsorption.
 
