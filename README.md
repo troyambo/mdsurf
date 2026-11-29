@@ -1,6 +1,6 @@
-# mdsurf
+# MDSurf
 
-`mdsurf` reconstructs the upper and lower surfactant monolayers from an MD trajectory. It treats each interface as a periodic height field, then calculates its normals and triangulated area. You can reconstruct individual frames or average the height fields over time windows. The package also records which molecules belong to each layer and reports adsorption. It does not calculate stress or interfacial tension.
+MDSurf reconstructs the upper and lower surfactant monolayers from an molecular dynamics trajectory. It treats each interface as a periodic height field, then calculates its normals and triangulated area. You can reconstruct individual frames or average the height fields over time windows. The package also records which molecules belong to each layer and reports adsorption.
 
 ## Install
 
@@ -11,7 +11,7 @@ python -m pip install -e .
 python -m pip install -e '.[viz]'  # optional Plotly figures
 ```
 
-The `examples/` directory includes small surfactant-only C10E6 and C13E5 trajectories. The topology and trajectory must contain the same atoms in the same order, with one surfactant molecule per residue. For quantitative work, use a topology with the bead masses from your force field. GRO files do not carry these masses; the C13E5 example therefore has a clear mass limitation.
+The `examples/` directory includes small surfactant-only C10E6 and C13E5 trajectories. The topology and trajectory must contain the same atoms in the same order, with one surfactant molecule per residue. For quantitative work, use a topology with the bead masses from your force field. GRO files do not carry these masses.
 
 ## Windowed analysis
 
@@ -62,7 +62,7 @@ Smoothing width affects both the apparent roughness and the area. The windowed a
 
 ## Scope and limitations
 
-The method assumes two interfaces that can each be written as a single height `z(x,y)`. It cannot describe overhangs or closed surfaces. The box must be orthorhombic and constant in size. Molecules split across periodic X, Y, or Z edges are joined for the mass-weighted COM; off-layer aggregates also use periodic 3D distances. Each surface still needs a Z seam away from it. Upper normals point toward +Z and lower normals toward −Z. Stress integration is a separate calculation.
+The method assumes two interfaces that can each be written as a single height `z(x,y)`. It cannot describe overhangs or closed surfaces. The box must be orthorhombic and constant in size. Molecules split across periodic X, Y, or Z edges are joined for the mass-weighted COM; off-layer aggregates also use periodic 3D distances. 
 
 ## Development and citation
 
